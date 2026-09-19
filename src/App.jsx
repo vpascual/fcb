@@ -72,6 +72,12 @@ function dateStr(d) {
   return `${y}${m}${day}`
 }
 
+// ESPN's site.api scoreboard endpoint no longer accepts a `dates` range
+// (single-date queries still work, but `YYYYMMDD-YYYYMMDD` now 400s). The
+// undocumented core API still supports ranged queries scoped to a team, so
+// we use it to find upcoming event IDs, then resolve each one individually
+// via the site.api summary endpoint (which has the full team/logo/status
+// payload the scoreboard endpoint used to give us for free).
 async function fetchUpcoming() {
   const now    = new Date()
   const cutoff = new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000)
@@ -80,35 +86,49 @@ async function fetchUpcoming() {
   const results = await Promise.all(
     LEAGUES.map(async league => {
       try {
-        const r = await fetch(
-          `https://site.api.espn.com/apis/site/v2/sports/soccer/${league.slug}/scoreboard?dates=${range}`
+        const listRes = await fetch(
+          `https://sports.core.api.espn.com/v2/sports/soccer/leagues/${league.slug}/seasons/${CURRENT_SEASON_START}/teams/${BARCA_ID}/events?dates=${range}&limit=1000`
         )
-        if (!r.ok) return []
-        const data = await r.json()
-        return (data.events ?? []).flatMap(event => {
-          const comp = event.competitions?.[0]
-          if (!comp) return []
-          const barca    = comp.competitors?.find(c => c.team?.id === BARCA_ID)
-          const opponent = comp.competitors?.find(c => c.team?.id !== BARCA_ID)
-          if (!barca || !opponent) return []
-          const completed = comp.status?.type?.completed ?? false
-          if (completed) return []
-          const date = new Date(event.date)
-          if (date < now) return []
-          return [{
-            id:           event.id,
-            date,
-            dateStr:      date.toLocaleDateString('ca', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' }),
-            timeStr:      date.toLocaleTimeString('ca', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Madrid' }) + ' CET',
-            opponent:     opponent.team?.displayName ?? 'Unknown',
-            opponentLogo: opponent.team?.logos?.[0]?.href ?? null,
-            isHome:       barca.homeAway === 'home',
-            league:       league.name,
-            leagueAbbr:   league.abbr,
-            leagueColor:  league.color,
-            leagueSlug:   league.slug,
-          }]
-        })
+        if (!listRes.ok) return []
+        const listData = await listRes.json()
+        const ids = (listData.items ?? [])
+          .map(it => it.$ref?.match(/\/events\/(\d+)/)?.[1])
+          .filter(Boolean)
+
+        const events = await Promise.all(
+          ids.map(async id => {
+            try {
+              const r = await fetch(
+                `https://site.api.espn.com/apis/site/v2/sports/soccer/${league.slug}/summary?event=${id}`
+              )
+              if (!r.ok) return null
+              const data = await r.json()
+              const comp = data.header?.competitions?.[0]
+              if (!comp) return null
+              const barca    = comp.competitors?.find(c => c.team?.id === BARCA_ID)
+              const opponent = comp.competitors?.find(c => c.team?.id !== BARCA_ID)
+              if (!barca || !opponent) return null
+              const completed = comp.status?.type?.completed ?? false
+              if (completed) return null
+              const date = new Date(comp.date)
+              if (date < now) return null
+              return {
+                id,
+                date,
+                dateStr:      date.toLocaleDateString('ca', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' }),
+                timeStr:      date.toLocaleTimeString('ca', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Madrid' }) + ' CET',
+                opponent:     opponent.team?.displayName ?? 'Unknown',
+                opponentLogo: opponent.team?.logos?.[0]?.href ?? null,
+                isHome:       barca.homeAway === 'home',
+                league:       league.name,
+                leagueAbbr:   league.abbr,
+                leagueColor:  league.color,
+                leagueSlug:   league.slug,
+              }
+            } catch { return null }
+          })
+        )
+        return events.filter(Boolean)
       } catch { return [] }
     })
   )
