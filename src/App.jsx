@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
 import { createPortal } from 'react-dom'
+import { pointsFor, playerPrediction, resultOf, regulationGoals, sanitizeScoreInput } from './scoring.js'
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 const BARCA_ID   = '83'
@@ -23,18 +24,14 @@ const PREVIOUS_SEASON = `${CURRENT_SEASON_START - 1}/${String(CURRENT_SEASON_STA
 const RESULT_SEASONS = [0, 1, 2].map(i => String(CURRENT_SEASON_START - i))
 const TWO_YEARS_AGO  = new Date(Date.UTC(CURRENT_SEASON_START - (RESULT_SEASONS.length - 1), 7, 1))
 
-// ─── Scoring ──────────────────────────────────────────────────────────────────
-function calcPoints(barcaGoals, oppGoals, predH, predA) {
-  if (predH === '' || predH == null || predA === '' || predA == null) return null
-  const [bh, bo, ph, po] = [barcaGoals, oppGoals, Number(predH), Number(predA)]
-  if (isNaN(ph) || isNaN(po)) return null
-  if (bh === ph && bo === po) return 5
-  const aGD = bh - bo, pGD = ph - po
-  if (Math.sign(aGD) === Math.sign(pGD) && aGD === pGD) return 3
-  if (Math.sign(aGD) === Math.sign(pGD)) return 1
-  return 0
-}
+const BARCA_LOGO = 'https://a.espncdn.com/i/teamlogos/soccer/500/83.png'
 
+// Hour + CET/CEST, always in Madrid time
+const KICKOFF_TIME_FMT = new Intl.DateTimeFormat('ca', {
+  hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Madrid', timeZoneName: 'short',
+})
+
+// ─── Scoring (logic lives in scoring.js) ─────────────────────────────────────
 const PT = {
   5: { icon: '🎯', cls: 'pts-5', text: 'Resultat exacte!'    },
   3: { icon: '⭐', cls: 'pts-3', text: 'Diferència correcta' },
@@ -78,10 +75,17 @@ function dateStr(d) {
 // we use it to find upcoming event IDs, then resolve each one individually
 // via the site.api summary endpoint (which has the full team/logo/status
 // payload the scoreboard endpoint used to give us for free).
+// A match that kicked off but hasn't finished is still returned (state 'in'),
+// so after a reload during the game the predict card stays on it, locked,
+// with the other player's prediction revealed.
+const DAY_MS = 24 * 60 * 60 * 1000
+const STALE_PRE_MATCH_MS = 3 * 60 * 60 * 1000  // 'pre' but kickoff long past → postponed / stale
+
 async function fetchUpcoming() {
   const now    = new Date()
-  const cutoff = new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000)
-  const range  = `${dateStr(now)}-${dateStr(cutoff)}`
+  const start  = new Date(now.getTime() - DAY_MS)   // catch a game that started before UTC midnight
+  const cutoff = new Date(now.getTime() + 90 * DAY_MS)
+  const range  = `${dateStr(start)}-${dateStr(cutoff)}`
 
   const results = await Promise.all(
     LEAGUES.map(async league => {
@@ -108,15 +112,15 @@ async function fetchUpcoming() {
               const barca    = comp.competitors?.find(c => c.team?.id === BARCA_ID)
               const opponent = comp.competitors?.find(c => c.team?.id !== BARCA_ID)
               if (!barca || !opponent) return null
-              const completed = comp.status?.type?.completed ?? false
-              if (completed) return null
+              const status = comp.status?.type ?? {}
+              if (status.completed || status.state === 'post') return null
               const date = new Date(comp.date)
-              if (date < now) return null
+              if (status.state !== 'in' && date.getTime() < now.getTime() - STALE_PRE_MATCH_MS) return null
               return {
                 id,
                 date,
                 dateStr:      date.toLocaleDateString('ca', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' }),
-                timeStr:      date.toLocaleTimeString('ca', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Madrid' }) + ' CET',
+                timeStr:      KICKOFF_TIME_FMT.format(date),
                 opponent:     opponent.team?.displayName ?? 'Unknown',
                 opponentLogo: opponent.team?.logos?.[0]?.href ?? null,
                 isHome:       barca.homeAway === 'home',
@@ -141,6 +145,24 @@ async function fetchUpcoming() {
 }
 
 // ─── ESPN: completed results ──────────────────────────────────────────────────
+// Game rule: only the 90-minute score counts. Extra-time goals are ignored and
+// a penalty shoot-out is a draw. The schedule endpoint only gives the final
+// score (including extra time), so for any match that didn't end in plain
+// full time we fetch its summary, which has per-period `linescores`.
+async function fetchRegulationScore(leagueSlug, eventId) {
+  try {
+    const r = await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${leagueSlug}/summary?event=${eventId}`)
+    if (!r.ok) return null
+    const data = await r.json()
+    const comps = data.header?.competitions?.[0]?.competitors ?? []
+    const barca    = comps.find(c => c.team?.id === BARCA_ID)
+    const opponent = comps.find(c => c.team?.id !== BARCA_ID)
+    const bg = regulationGoals(barca?.linescores)
+    const og = regulationGoals(opponent?.linescores)
+    return bg == null || og == null ? null : { barcaGoals: bg, opponentGoals: og }
+  } catch { return null }
+}
+
 async function fetchCompleted() {
   const now = new Date()
   const promises = LEAGUES.flatMap(l =>
@@ -156,9 +178,13 @@ async function fetchCompleted() {
           if (!comp.status?.type?.completed) return []
           const date = new Date(event.date)
           if (date < TWO_YEARS_AGO || date > now) return []
-          let result = 'D'
-          if (barca.winner === true)         result = 'W'
-          else if (opponent.winner === true) result = 'L'
+          const barcaGoals    = Math.round(barca.score?.value    ?? -1)
+          const opponentGoals = Math.round(opponent.score?.value ?? -1)
+          const statusName    = comp.status?.type?.name ?? ''
+          const extended      = statusName !== 'STATUS_FULL_TIME' && statusName !== 'STATUS_FINAL'
+          const shootout = barca.shootoutScore != null && opponent.shootoutScore != null
+            ? { barca: barca.shootoutScore, opponent: opponent.shootoutScore }
+            : null
           return [{
             id:            event.id,
             date,
@@ -166,9 +192,14 @@ async function fetchCompleted() {
             opponent:      opponent.team?.displayName ?? 'Unknown',
             opponentLogo:  opponent.team?.logos?.[0]?.href ?? null,
             isHome:        barca.homeAway === 'home',
-            barcaGoals:    Math.round(barca.score?.value    ?? -1),
-            opponentGoals: Math.round(opponent.score?.value ?? -1),
-            result,
+            // Overwritten with the 90-minute score below when `extended`
+            barcaGoals,
+            opponentGoals,
+            finalGoals:    { barca: barcaGoals, opponent: opponentGoals },
+            extended,
+            shootout,
+            scoreReliable: !extended,
+            result:        resultOf(barcaGoals, opponentGoals),
             season:      getMatchSeason(date),
             league:      l.name,
             leagueAbbr:  l.abbr,
@@ -182,32 +213,79 @@ async function fetchCompleted() {
   const flat = (await Promise.all(promises)).flat()
   const seen = new Set()
   const unique = flat.filter(m => { if (seen.has(m.id)) return false; seen.add(m.id); return true })
+
+  // Replace final score with the 90-minute score for extra-time / penalty games.
+  // If ESPN doesn't give us the breakdown, the match keeps scoreReliable=false
+  // and is left out of scoring rather than scored on the extra-time result.
+  await Promise.all(unique.filter(m => m.extended).map(async m => {
+    const reg = await fetchRegulationScore(m.leagueSlug, m.id)
+    if (!reg) return
+    m.barcaGoals    = reg.barcaGoals
+    m.opponentGoals = reg.opponentGoals
+    m.result        = resultOf(reg.barcaGoals, reg.opponentGoals)
+    m.scoreReliable = true
+    // Plain full time reported with an unusual status name: nothing extra to show
+    if (!m.shootout && reg.barcaGoals === m.finalGoals.barca && reg.opponentGoals === m.finalGoals.opponent) {
+      m.extended = false
+    }
+  }))
+
   unique.sort((a, b) => b.date - a.date)
   return unique
 }
 
 // ─── Google Sheets / Apps Script ─────────────────────────────────────────────
-// Sheet columns: matchId | victorHome | victorAway | maxHome | maxAway
-async function fetchPredictions() {
-  if (!SCRIPT_URL) return {}
-  try {
-    const r = await fetch(`${SCRIPT_URL}?action=getData`)
-    if (!r.ok) return {}
-    const data = await r.json()
-    const map = {}
-    ;(data.predictions ?? []).forEach(p => { map[String(p.matchId)] = p })
-    return map
-  } catch { return {} }
+// Sheet columns: matchId | victorHome | victorAway | maxHome | maxAway | kickoff | league
+// The script enforces the rules (PIN, kickoff lock, hiding the other player's
+// prediction until kickoff). See google-apps-script.js.
+const PIN_KEY    = 'barca_pin'
+const PLAYER_KEY = 'barca_player'
+
+function readStorage(key) { try { return localStorage.getItem(key) } catch { return null } }
+function writeStorage(key, val) {
+  try { val == null ? localStorage.removeItem(key) : localStorage.setItem(key, val) } catch { /* ignore */ }
 }
 
-// GET-based save avoids CORS preflight
-async function savePrediction(matchId, player, h, a) {
-  if (!SCRIPT_URL) return
+function scriptUrl(params) {
+  return `${SCRIPT_URL}?${new URLSearchParams(params).toString()}`
+}
+
+// → { ok: true, predictions } | { ok: false, error: 'auth' | 'network' | ... }
+async function fetchPredictions(player, pin) {
+  if (!SCRIPT_URL) return { ok: true, predictions: {} }
   try {
-    await fetch(
-      `${SCRIPT_URL}?action=save&matchId=${encodeURIComponent(matchId)}&player=${player}&h=${Number(h)}&a=${Number(a)}`
-    )
-  } catch { /* fire & forget */ }
+    const params = { action: 'getData' }
+    if (player && pin) Object.assign(params, { player, pin })
+    const r = await fetch(scriptUrl(params))
+    if (!r.ok) return { ok: false, error: 'network' }
+    const data = await r.json()
+    if (data.error) return { ok: false, error: data.error }
+    const map = {}
+    ;(data.predictions ?? []).forEach(p => { map[String(p.matchId)] = p })
+    return { ok: true, predictions: map }
+  } catch { return { ok: false, error: 'network' } }
+}
+
+// GET-based save avoids CORS preflight.
+// → { ok: true } | { ok: false, error: 'auth' | 'locked' | 'invalid' | 'espn' | 'network' | 'server' }
+async function savePrediction({ matchId, league, player, pin, h, a }) {
+  if (!SCRIPT_URL) return { ok: false, error: 'config' }
+  try {
+    const r = await fetch(scriptUrl({ action: 'save', matchId, league, player, pin, h: Number(h), a: Number(a) }))
+    if (!r.ok) return { ok: false, error: 'network' }
+    const data = await r.json()
+    return data.ok ? { ok: true } : { ok: false, error: data.error ?? 'server' }
+  } catch { return { ok: false, error: 'network' } }
+}
+
+const SAVE_ERRORS = {
+  auth:    'PIN incorrecte. Torna a triar jugador.',
+  locked:  'El partit ja ha començat: pronòstic tancat.',
+  invalid: 'Pronòstic no vàlid.',
+  espn:    "No s'ha pogut verificar el partit amb ESPN. Torna-ho a provar.",
+  network: "Error de connexió: el pronòstic NO s'ha desat.",
+  server:  "Error del servidor: el pronòstic NO s'ha desat.",
+  config:  'Google Sheets no està configurat.',
 }
 
 // ─── ESPN: player stats ───────────────────────────────────────────────────────
@@ -217,14 +295,16 @@ const PLAYER_SEASON_LABELS = Object.fromEntries(
 )
 const PLAYER_CACHE_TTL = 12 * 60 * 60 * 1000  // 12 h
 
-// Radar axes: attacking at top (0°, 60°, 300°), defensive at bottom (120°, 180°, 240°)
+// Radar axes: attacking at top (0°, 60°, 300°), rest at bottom (120°, 180°, 240°).
+// Labels say exactly what ESPN measures: totals for the season, not per match.
+// foulsWon = ESPN `foulsSuffered`, foulsCommitted = ESPN `foulsCommitted`.
 const RADAR_AXES = [
-  { key: 'goals',          label: 'Gols'    },  // 0°   top          ← atac
-  { key: 'assists',        label: 'Assist.' },  // 60°  sup-dreta    ← atac
-  { key: 'totalShots',     label: 'Tirs'    },  // 120° inf-dreta    ← esforç
-  { key: 'foulsCommitted', label: 'Pressió' },  // 180° baix         ← defensa
-  { key: 'foulsWon',       label: 'Duels'   },  // 240° inf-esquerra ← defensa
-  { key: 'shotsOnTarget',  label: 'Tirs/P'  },  // 300° sup-esquerra ← atac
+  { key: 'goals',          label: 'Gols'       },  // 0°   top
+  { key: 'assists',        label: 'Assist.'    },  // 60°  sup-dreta
+  { key: 'totalShots',     label: 'Tirs'       },  // 120° inf-dreta
+  { key: 'foulsCommitted', label: 'F. fetes'   },  // 180° baix
+  { key: 'foulsWon',       label: 'F. rebudes' },  // 240° inf-esquerra
+  { key: 'shotsOnTarget',  label: 'Tirs/P'     },  // 300° sup-esquerra
 ]
 
 // Position → display group
@@ -237,7 +317,7 @@ function posGroup(pos) {
 }
 
 // Single API call with localStorage caching
-async function fetchPlayerStats(seasonYear = '2025') {
+async function fetchPlayerStats(seasonYear) {
   const cacheKey = `barca_players_${seasonYear}`
   try {
     const cached = localStorage.getItem(cacheKey)
@@ -283,14 +363,21 @@ async function fetchPlayerStats(seasonYear = '2025') {
     }).filter(Boolean)
       .sort((a, b) => b.goals - a.goals || b.assists - a.assists || b.appearances - a.appearances)
 
-    try { localStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now(), data: players })) } catch { }
+    // Don't cache an empty roster for 12 h — it's usually a transient ESPN hiccup
+    if (players.length > 0) {
+      try { localStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now(), data: players })) } catch { }
+    }
     return players
   } catch { return [] }
 }
 
 // ─── Root App ─────────────────────────────────────────────────────────────────
 export default function App() {
-  const [player, setPlayer] = useState(() => localStorage.getItem('barca_player'))
+  // Identity: player + PIN, both remembered on this device. The PIN is
+  // checked by the Apps Script on every request.
+  const [player, setPlayer] = useState(() => readStorage(PLAYER_KEY))
+  const [pin,    setPin   ] = useState(() => readStorage(PIN_KEY))
+  const loggedIn = !!player && (!!pin || !SCRIPT_URL)
 
   const TABS = ['predict', 'results', 'standings', 'players']
   const [tab, setTab] = useState(() => {
@@ -318,18 +405,20 @@ export default function App() {
   const [loadingUp,    setLoadingUp   ] = useState(true)
   const [loadingComp,  setLoadingComp ] = useState(true)
   const [loadingPreds, setLoadingPreds] = useState(true)
+  const [predsError,   setPredsError  ] = useState(null)
 
   const [predH,    setPredH   ] = useState('')
   const [predA,    setPredA   ] = useState('')
   const [saving,   setSaving  ] = useState(false)
-  const [savedMsg, setSavedMsg] = useState('')
+  const [saveMsg,  setSaveMsg ] = useState(null)   // { ok: bool, text }
   const [filterRes,    setFilterRes    ] = useState('all')
   const [filterSeason, setFilterSeason ] = useState('all')
 
-  const [playerSeason,    setPlayerSeason   ] = useState(RESULT_SEASONS[0])
-  const [playerStats,     setPlayerStats    ] = useState([])
-  const [loadingPlayers,  setLoadingPlayers ] = useState(false)
-  const playersFetchedRef = useRef(new Set())
+  // Player stats keyed by season, so switching back and forth never shows a
+  // stale or empty list, and a late response can't overwrite another season.
+  const [playerSeason,  setPlayerSeason ] = useState(RESULT_SEASONS[0])
+  const [statsBySeason, setStatsBySeason] = useState({})
+  const requestedSeasonsRef = useRef(new Set())
 
   // Live clock — updates every 30 s so the lock engages at kickoff
   const [now, setNow] = useState(() => new Date())
@@ -341,47 +430,76 @@ export default function App() {
   useEffect(() => {
     fetchUpcoming().then(u => { setUpcoming(u); setLoadingUp(false) })
     fetchCompleted().then(c => { setCompleted(c); setLoadingComp(false) })
-    fetchPredictions().then(p => { setPredictions(p); setLoadingPreds(false) })
   }, [])
 
-  // Fetch player stats lazily when the Players tab is first visited (per season)
+  function logout(message) {
+    writeStorage(PLAYER_KEY, null)
+    writeStorage(PIN_KEY, null)
+    setPlayer(null)
+    setPin(null)
+    setPredictions({})
+    setPredsError(message ?? null)
+  }
+
+  async function loadPredictions() {
+    const res = await fetchPredictions(player, pin)
+    if (res.ok) {
+      setPredictions(res.predictions)
+      setPredsError(null)
+    } else if (res.error === 'auth') {
+      logout('El PIN ha canviat o no és correcte. Torna a entrar.')
+    } else {
+      setPredsError("No s'han pogut carregar els pronòstics.")
+    }
+    setLoadingPreds(false)
+  }
+
+  useEffect(() => {
+    if (!loggedIn) return
+    setLoadingPreds(true)
+    loadPredictions()
+  }, [loggedIn, player, pin])
+
+  // Fetch player stats lazily when the Players tab is visited (once per season)
   useEffect(() => {
     if (tab !== 'players') return
-    if (playersFetchedRef.current.has(playerSeason)) return
-    setLoadingPlayers(true)
-    fetchPlayerStats(playerSeason).then(stats => {
-      setPlayerStats(stats)
-      setLoadingPlayers(false)
-      playersFetchedRef.current.add(playerSeason)
+    if (requestedSeasonsRef.current.has(playerSeason)) return
+    requestedSeasonsRef.current.add(playerSeason)
+    const season = playerSeason
+    fetchPlayerStats(season).then(stats => {
+      setStatsBySeason(prev => ({ ...prev, [season]: stats }))
     })
   }, [tab, playerSeason])
+  const playerStats    = statsBySeason[playerSeason] ?? []
+  const loadingPlayers = !(playerSeason in statsBySeason)
 
   const nextMatch     = upcoming[0] ?? null
   const futureMatches = upcoming.slice(1, 6)
+  const isMatchLocked = nextMatch ? nextMatch.date <= now : false
+
+  // At kickoff the server starts revealing the other player's prediction:
+  // reload then, and once more a minute later in case clocks disagree.
+  useEffect(() => {
+    if (!isMatchLocked || !loggedIn || !SCRIPT_URL) return
+    loadPredictions()
+    const id = setTimeout(loadPredictions, 60_000)
+    return () => clearTimeout(id)
+  }, [isMatchLocked, nextMatch?.id, loggedIn])
 
   // Pre-fill form with stored prediction
   useEffect(() => {
     if (!nextMatch || !player) return
-    const stored = predictions[nextMatch.id]
-    if (!stored) { setPredH(''); setPredA(''); return }
-    const h = player === 'victor' ? stored.victorHome : stored.maxHome
-    const a = player === 'victor' ? stored.victorAway : stored.maxAway
-    setPredH(h !== '' && h != null ? String(h) : '')
-    setPredA(a !== '' && a != null ? String(a) : '')
+    const { home, away } = playerPrediction(predictions[nextMatch.id], player)
+    setPredH(home !== '' && home != null ? String(home) : '')
+    setPredA(away !== '' && away != null ? String(away) : '')
   }, [nextMatch?.id, player, predictions])
 
-  // Standings: merge predictions with completed results by ESPN event id
+  // Standings: merge predictions with completed results by ESPN event id.
+  // Matches whose 90-minute score couldn't be confirmed are left out.
   const scoredMatches = useMemo(() =>
-    completed.filter(m => predictions[m.id]).map(m => {
-      const p  = predictions[m.id]
-      // predH = home team goals, predA = away team goals
-      // calcPoints expects (barcaGoals, oppGoals, predBarca, predOpp)
-      // so for away games, FCB is the away team → swap predH/predA
-      const [vBarca, vOpp] = m.isHome ? [p.victorHome, p.victorAway] : [p.victorAway, p.victorHome]
-      const [mBarca, mOpp] = m.isHome ? [p.maxHome,    p.maxAway]    : [p.maxAway,    p.maxHome]
-      const vp = calcPoints(m.barcaGoals, m.opponentGoals, vBarca, vOpp)
-      const mp = calcPoints(m.barcaGoals, m.opponentGoals, mBarca, mOpp)
-      return { ...m, pred: p, victorPts: vp, maxPts: mp }
+    completed.filter(m => predictions[m.id] && m.scoreReliable).map(m => {
+      const p = predictions[m.id]
+      return { ...m, pred: p, victorPts: pointsFor(m, p, 'victor'), maxPts: pointsFor(m, p, 'max') }
     }),
     [completed, predictions]
   )
@@ -401,18 +519,14 @@ export default function App() {
   // Previous season recap: iterate ALL completed matches of that season (not
   // just scoredMatches) so missed predictions ("oblidats") get counted too.
   const previousSeasonStats = useMemo(() => {
-    const matches = completed.filter(m => m.season === PREVIOUS_SEASON)
+    const matches = completed.filter(m => m.season === PREVIOUS_SEASON && m.scoreReliable)
     const mk = playerId => {
       let placed = 0, forgotten = 0, exact = 0, gd = 0, result = 0, wrong = 0, points = 0
       matches.forEach(m => {
-        const p = predictions[m.id]
-        const h = p ? p[`${playerId}Home`] : null
-        const a = p ? p[`${playerId}Away`] : null
-        if (h === '' || h == null) { forgotten++; return }
+        const pts = pointsFor(m, predictions[m.id], playerId)
+        if (pts == null) { forgotten++; return }
         placed++
-        const [pb, po] = m.isHome ? [h, a] : [a, h]
-        const pts = calcPoints(m.barcaGoals, m.opponentGoals, pb, po)
-        points += pts ?? 0
+        points += pts
         if      (pts === 5) exact++
         else if (pts === 3) gd++
         else if (pts === 1) result++
@@ -427,43 +541,41 @@ export default function App() {
     return { total: matches.length, victor: mk('victor'), max: mk('max') }
   }, [completed, predictions])
 
-  const myPredStored = nextMatch && (() => {
-    const p = predictions[nextMatch.id]
-    if (!p) return false
-    const h = player === 'victor' ? p.victorHome : p.maxHome
-    return h !== '' && h != null
-  })()
+  const nextPred     = nextMatch ? predictions[nextMatch.id] : null
+  const myPredStored = !!nextMatch && playerPrediction(nextPred, player).placed
 
-  const oppId  = player === 'victor' ? 'max' : 'victor'
-  const oppPred = nextMatch && (() => {
-    const p = predictions[nextMatch.id]
-    if (!p) return null
-    const h = oppId === 'victor' ? p.victorHome : p.maxHome
-    const a = oppId === 'victor' ? p.victorAway : p.maxAway
-    if (h === '' || h == null) return null
-    return { h, a }
-  })()
-
-  function selectPlayer(p) { setPlayer(p); localStorage.setItem('barca_player', p) }
-
-  const isMatchLocked = nextMatch ? nextMatch.date <= now : false
+  const oppId = player === 'victor' ? 'max' : 'victor'
+  // Before kickoff the server blanks the values but still says whether the
+  // other player has submitted.
+  const oppPrediction = playerPrediction(nextPred, oppId)
+  const oppPred = oppPrediction.placed ? { h: oppPrediction.home, a: oppPrediction.away } : null
+  const oppSubmitted = !!nextPred?.[`${oppId}Submitted`] || oppPrediction.placed
 
   async function handleSave() {
     if (!nextMatch || predH === '' || predA === '' || !player) return
-    if (nextMatch.date <= new Date()) return  // hard guard — match already started
+    if (nextMatch.date <= new Date()) return  // client-side guard; the server enforces it too
     setSaving(true)
-    await savePrediction(nextMatch.id, player, predH, predA)
+    setSaveMsg(null)
+    const res = await savePrediction({
+      matchId: nextMatch.id, league: nextMatch.leagueSlug, player, pin, h: predH, a: predA,
+    })
+    setSaving(false)
+    if (!res.ok) {
+      setSaveMsg({ ok: false, text: SAVE_ERRORS[res.error] ?? SAVE_ERRORS.server })
+      if (res.error === 'auth') logout(SAVE_ERRORS.auth)
+      return
+    }
     setPredictions(prev => ({
       ...prev,
       [nextMatch.id]: {
         ...(prev[nextMatch.id] ?? { matchId: nextMatch.id }),
         [`${player}Home`]: Number(predH),
         [`${player}Away`]: Number(predA),
+        [`${player}Submitted`]: true,
       }
     }))
-    setSaving(false)
-    setSavedMsg('Desat ✓')
-    setTimeout(() => setSavedMsg(''), 3000)
+    setSaveMsg({ ok: true, text: 'Desat ✓' })
+    setTimeout(() => setSaveMsg(null), 3000)
   }
 
   const seasons = useMemo(() =>
@@ -478,29 +590,43 @@ export default function App() {
     return list
   }, [completed, filterSeason, filterRes])
 
+  // Called by the gate once the PIN has been accepted by the server
+  function login(p, newPin, preds) {
+    writeStorage(PLAYER_KEY, p)
+    writeStorage(PIN_KEY, newPin)
+    if (preds) { setPredictions(preds); setLoadingPreds(false) }
+    setPredsError(null)
+    setPlayer(p)
+    setPin(newPin)
+  }
+
   return (
     <div className="app">
-      <Header player={player} standings={standings} onSwitch={() => setPlayer(null)} />
+      <Header player={loggedIn ? player : null} standings={standings} onSwitch={() => logout()} />
 
-      {!player
-        ? <PlayerGate onSelect={selectPlayer} />
+      {!loggedIn
+        ? <PlayerGate onLogin={login} notice={predsError} />
         : <>
             <Nav tab={tab} onTab={setTab} />
             <main className="main">
+              {predsError && <div className="error-banner">{predsError}</div>}
 
               {tab === 'predict' && (
                 <PredictTab
                   nextMatch={nextMatch}
                   futureMatches={futureMatches}
                   loadingUp={loadingUp}
+                  isLocked={isMatchLocked}
                   player={player}
                   oppId={oppId}
                   predH={predH} predA={predA}
-                  onH={setPredH} onA={setPredA}
+                  onH={v => setPredH(sanitizeScoreInput(v))}
+                  onA={v => setPredA(sanitizeScoreInput(v))}
                   onSave={handleSave}
-                  saving={saving} savedMsg={savedMsg}
+                  saving={saving} saveMsg={saveMsg}
                   myPredStored={myPredStored}
                   oppPred={oppPred}
+                  oppSubmitted={oppSubmitted}
                   standings={standings}
                   hasScored={currentSeasonMatches.length > 0}
                   scriptConfigured={!!SCRIPT_URL}
@@ -536,11 +662,7 @@ export default function App() {
                   stats={playerStats}
                   loading={loadingPlayers}
                   season={playerSeason}
-                  onSeason={s => {
-                    if (s === playerSeason) return
-                    setPlayerSeason(s)
-                    setPlayerStats([])
-                  }}
+                  onSeason={setPlayerSeason}
                 />
               )}
 
@@ -557,14 +679,14 @@ function Header({ player, standings, onSwitch }) {
   return (
     <header className="header">
       <div className="header-inner">
-        <img src="https://a.espncdn.com/i/teamlogos/soccer/500/83.png" alt="FCB" className="crest"
+        <img src={BARCA_LOGO} alt="FCB" className="crest"
           onError={e => { e.target.style.display = 'none' }} />
         <div className="header-text">
           <h1>Pronòstics FCB</h1>
           <p>Victor 👨 vs Max 👦 · {CURRENT_SEASON}</p>
         </div>
         {p && (
-          <button className="player-chip" onClick={onSwitch}>
+          <button className="player-chip" onClick={onSwitch} title="Canvia de jugador">
             {p.emoji} {p.label}
             <span className="chip-pts">{standings[player]}pts</span>
           </button>
@@ -575,13 +697,57 @@ function Header({ player, standings, onSwitch }) {
 }
 
 // ─── Player gate ──────────────────────────────────────────────────────────────
-function PlayerGate({ onSelect }) {
+const GATE_PLAYERS = [{ id: 'victor', emoji: '👨', label: 'Victor' }, { id: 'max', emoji: '👦', label: 'Max' }]
+
+function PlayerGate({ onLogin, notice }) {
+  const [chosen,   setChosen  ] = useState(null)
+  const [pinInput, setPinInput] = useState('')
+  const [checking, setChecking] = useState(false)
+  const [error,    setError   ] = useState(null)
+
+  async function choose(id) {
+    if (!SCRIPT_URL) { onLogin(id, null, null); return }
+    setChosen(id)
+    setPinInput('')
+    setError(null)
+  }
+
+  async function submit(e) {
+    e.preventDefault()
+    if (!pinInput) return
+    setChecking(true)
+    setError(null)
+    const res = await fetchPredictions(chosen, pinInput)
+    setChecking(false)
+    if (res.ok) onLogin(chosen, pinInput, res.predictions)
+    else setError(res.error === 'auth' ? 'PIN incorrecte' : "Error de connexió. Torna-ho a provar.")
+  }
+
+  if (chosen) {
+    const p = GATE_PLAYERS.find(x => x.id === chosen)
+    return (
+      <form className="player-gate" onSubmit={submit}>
+        <p className="gate-label">{p.emoji} {p.label}, quin és el teu PIN?</p>
+        <input type="password" inputMode="numeric" autoComplete="current-password" autoFocus
+          className="pin-input" value={pinInput} onChange={e => setPinInput(e.target.value)} />
+        {error && <p className="gate-error">{error}</p>}
+        <div className="gate-actions">
+          <button type="button" className="pill" onClick={() => setChosen(null)}>← Enrere</button>
+          <button type="submit" className="save-btn" disabled={checking || !pinInput}>
+            {checking ? '…' : 'Entra'}
+          </button>
+        </div>
+      </form>
+    )
+  }
+
   return (
     <div className="player-gate">
+      {notice && <p className="gate-error">{notice}</p>}
       <p className="gate-label">Qui juga?</p>
       <div className="gate-buttons">
-        {[{ id: 'victor', emoji: '👨', label: 'Victor' }, { id: 'max', emoji: '👦', label: 'Max' }].map(p => (
-          <button key={p.id} className="gate-btn" onClick={() => onSelect(p.id)}>
+        {GATE_PLAYERS.map(p => (
+          <button key={p.id} className="gate-btn" onClick={() => choose(p.id)}>
             <span className="gate-emoji">{p.emoji}</span>
             <span>{p.label}</span>
           </button>
@@ -611,10 +777,10 @@ function Nav({ tab, onTab }) {
 
 // ─── Predict tab ──────────────────────────────────────────────────────────────
 function PredictTab({
-  nextMatch, futureMatches, loadingUp,
+  nextMatch, futureMatches, loadingUp, isLocked,
   player, oppId, predH, predA, onH, onA,
-  onSave, saving, savedMsg,
-  myPredStored, oppPred,
+  onSave, saving, saveMsg,
+  myPredStored, oppPred, oppSubmitted,
   standings, hasScored, scriptConfigured,
 }) {
   return (
@@ -627,11 +793,13 @@ function PredictTab({
         ? <EmptyCard icon="⏳" text="No s'ha trobat cap partit en els propers 90 dies." />
         : <PredictCard
             match={nextMatch}
+            isLocked={isLocked}
             player={player} oppId={oppId}
             predH={predH} predA={predA}
             onH={onH} onA={onA}
-            onSave={onSave} saving={saving} savedMsg={savedMsg}
-            myPredStored={myPredStored} oppPred={oppPred}
+            onSave={onSave} saving={saving} saveMsg={saveMsg}
+            myPredStored={myPredStored} oppPred={oppPred} oppSubmitted={oppSubmitted}
+            scriptConfigured={scriptConfigured}
           />
       }
 
@@ -655,19 +823,19 @@ function PredictTab({
   )
 }
 
-function PredictCard({ match, player, oppId, predH, predA, onH, onA, onSave, saving, savedMsg, myPredStored, oppPred }) {
-  const now = new Date()
-  const isLocked = match.date < now
-  const remaining = !isLocked ? timeLeft(match.date) : null
+const PLAYER_LABEL = { victor: '👨 Victor', max: '👦 Max' }
 
-  const playerLabel = { victor: '👨 Victor', max: '👦 Max' }
-  const oppLabel    = { victor: '👨 Victor', max: '👦 Max' }
+function PredictCard({
+  match, isLocked, player, oppId, predH, predA, onH, onA,
+  onSave, saving, saveMsg, myPredStored, oppPred, oppSubmitted, scriptConfigured,
+}) {
+  const remaining = !isLocked ? timeLeft(match.date) : null
 
   // Home team on left, away team on right
   const homeName = match.isHome ? 'FC Barcelona' : match.opponent
-  const homeLogo = match.isHome ? 'https://a.espncdn.com/i/teamlogos/soccer/500/83.png' : match.opponentLogo
+  const homeLogo = match.isHome ? BARCA_LOGO : match.opponentLogo
   const awayName = match.isHome ? match.opponent : 'FC Barcelona'
-  const awayLogo = match.isHome ? match.opponentLogo : 'https://a.espncdn.com/i/teamlogos/soccer/500/83.png'
+  const awayLogo = match.isHome ? match.opponentLogo : BARCA_LOGO
 
   // predH = home team goals, predA = away team goals — always left=home, right=away
   const oppScore = oppPred ? `${oppPred.h} – ${oppPred.a}` : null
@@ -702,39 +870,41 @@ function PredictCard({ match, player, oppId, predH, predA, onH, onA, onSave, sav
 
       {/* Your prediction */}
       <div className="pc-pred-section">
-        <div className="pc-pred-label">Pronòstic de {playerLabel[player]}</div>
+        <div className="pc-pred-label">Pronòstic de {PLAYER_LABEL[player]}</div>
         <div className="pc-inputs-wrap">
           <div className="pc-inputs-row">
             <div className="pc-input-side">
-              <input type="number" min="0" max="20" className="score-input" placeholder="–"
+              <input type="number" min="0" max="20" step="1" inputMode="numeric" className="score-input" placeholder="–"
+                aria-label={`Gols ${homeName}`}
                 value={predH} onChange={e => onH(e.target.value)} disabled={isLocked} />
             </div>
             <span className="input-sep">–</span>
             <div className="pc-input-side pc-input-side-r">
-              <input type="number" min="0" max="20" className="score-input" placeholder="–"
+              <input type="number" min="0" max="20" step="1" inputMode="numeric" className="score-input" placeholder="–"
+                aria-label={`Gols ${awayName}`}
                 value={predA} onChange={e => onA(e.target.value)} disabled={isLocked} />
             </div>
           </div>
           {!isLocked && (
             <button className="save-btn" onClick={onSave}
-              disabled={saving || predH === '' || predA === ''}>
+              disabled={!scriptConfigured || saving || predH === '' || predA === ''}>
               {saving ? '…' : myPredStored ? 'Actualitza' : 'Desa'}
             </button>
           )}
         </div>
-        {savedMsg && <div className="saved-msg">{savedMsg}</div>}
+        {saveMsg && <div className={saveMsg.ok ? 'saved-msg' : 'save-error'} role="status">{saveMsg.text}</div>}
       </div>
 
       {/* Other player's prediction — only revealed once the match has started */}
       <div className="pc-opp-pred">
         <div className="pc-pred-label">
-          Pronòstic de {oppLabel[oppId]}
-          {!isLocked && oppPred && <span className="opp-submitted-badge">✓ Enviat</span>}
+          Pronòstic de {PLAYER_LABEL[oppId]}
+          {!isLocked && oppSubmitted && <span className="opp-submitted-badge">✓ Enviat</span>}
         </div>
         {isLocked
           ? oppScore
             ? <div className="opp-revealed">{oppScore}</div>
-            : <div className="opp-pending">Encara no enviat</div>
+            : <div className="opp-pending">{oppSubmitted ? 'Carregant…' : 'No enviat'}</div>
           : <div className="opp-hidden">🙈 Es revela quan comenci el partit</div>
         }
       </div>
@@ -867,6 +1037,22 @@ function ResultsTab({ scoredMatches, completed, filtered, filterRes, onFilter, f
   )
 }
 
+// Shown under the score when the 90-minute result isn't the whole story.
+// Scores are in home–away order, like everything else on screen.
+function ExtraTimeNote({ match: m }) {
+  if (!m.extended) return null
+  const ha = (b, o) => m.isHome ? `${b}–${o}` : `${o}–${b}`
+  if (!m.scoreReliable) {
+    return <div className="extra-note">Inclou pròrroga · resultat dels 90' no disponible, no puntua</div>
+  }
+  const parts = ["Resultat als 90'"]
+  if (m.finalGoals.barca !== m.barcaGoals || m.finalGoals.opponent !== m.opponentGoals) {
+    parts.push(`pròrroga ${ha(m.finalGoals.barca, m.finalGoals.opponent)}`)
+  }
+  if (m.shootout) parts.push(`penals ${ha(m.shootout.barca, m.shootout.opponent)}`)
+  return <div className="extra-note">{parts.join(' · ')}</div>
+}
+
 function ScoredMatchCard({ match }) {
   const { barcaGoals: bh, opponentGoals: bo, pred, victorPts: vp, maxPts: mp } = match
   const resultColor = bh > bo ? '#27ae60' : bh === bo ? '#f39c12' : '#e74c3c'
@@ -884,6 +1070,7 @@ function ScoredMatchCard({ match }) {
         <strong className="sc-score">{match.isHome ? bh : bo} – {match.isHome ? bo : bh}</strong>
         <span>{match.isHome ? match.opponent : 'FC Barcelona'}</span>
       </div>
+      <ExtraTimeNote match={match} />
       <div className="sc-preds">
         <PredResultRow label="👨 Victor" h={pred.victorHome} a={pred.victorAway} pts={vp} />
         <PredResultRow label="👦 Max"    h={pred.maxHome}    a={pred.maxAway}    pts={mp} />
@@ -920,7 +1107,7 @@ function HistoryCard({ match }) {
       <div className="mc-body">
         <div className="mc-team">
           {match.isHome ? (
-            <img src="https://a.espncdn.com/i/teamlogos/soccer/500/83.png" alt="FCB" className="mc-logo"
+            <img src={BARCA_LOGO} alt="FCB" className="mc-logo"
               onError={e => { e.target.style.display = 'none' }} />
           ) : (
             match.opponentLogo && <img src={match.opponentLogo} alt={match.opponent} className="mc-logo"
@@ -942,11 +1129,12 @@ function HistoryCard({ match }) {
             match.opponentLogo && <img src={match.opponentLogo} alt={match.opponent} className="mc-logo"
               onError={e => { e.target.style.display = 'none' }} />
           ) : (
-            <img src="https://a.espncdn.com/i/teamlogos/soccer/500/83.png" alt="FCB" className="mc-logo"
+            <img src={BARCA_LOGO} alt="FCB" className="mc-logo"
               onError={e => { e.target.style.display = 'none' }} />
           )}
         </div>
       </div>
+      <ExtraTimeNote match={match} />
     </div>
   )
 }
@@ -1043,7 +1231,7 @@ function LastSeasonSummary({ stats }) {
     { label: 'Pronòstics fets',       v: v.placed,        m: m.placed        },
     { label: 'Oblidats',              v: v.forgotten,     m: m.forgotten     },
     { label: '🎯 Exactes',            v: v.exact,          m: m.exact         },
-    { label: '⭐ Golejada correcta',   v: v.gd,             m: m.gd            },
+    { label: '⭐ Diferència correcta', v: v.gd,             m: m.gd            },
     { label: '✓ Resultat',            v: v.result,         m: m.result        },
     { label: '✗ Errats',              v: v.wrong,          m: m.wrong         },
     { label: 'Encerts',               v: v.hits,           m: m.hits          },
@@ -1157,7 +1345,7 @@ function downloadCsv(stats, season) {
   const headers = [
     'Nom', 'Posició', 'Grup', 'Dorsal', 'Partits',
     'Gols', 'Assistències', 'Tirs a porta', 'Tirs totals',
-    'Duels guanyats', 'Faltes comeses',
+    'Faltes rebudes', 'Faltes comeses',
     'Targetes grogues', 'Targetes vermelles',
     'Aturades', 'Gols encaixats',
   ]
@@ -1168,7 +1356,13 @@ function downloadCsv(stats, season) {
     p.yellowCards, p.redCards,
     p.saves, p.goalsConceded,
   ])
-  const csv = [headers, ...rows].map(r => r.join(',')).join('\n')
+  // ';' + BOM: what Excel expects with a Catalan/Spanish locale, so columns
+  // split and accents survive. Fields are quoted when needed.
+  const cell = v => {
+    const str = String(v ?? '')
+    return /[";\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str
+  }
+  const csv = '\uFEFF' + [headers, ...rows].map(r => r.map(cell).join(';')).join('\r\n')
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
   const url  = URL.createObjectURL(blob)
   const a    = document.createElement('a')
@@ -1226,7 +1420,10 @@ function PlayersTab({ stats, loading, season, onSeason }) {
             <section key={grp} style={{ marginBottom: '2rem' }}>
               <h2 className="section-title">{grp}</h2>
               <div className="players-grid">
-                {grouped[grp].map(p => <PlayerCard key={p.id} player={p} maxValues={maxValues} />)}
+                {grouped[grp].map(p => (
+                  <PlayerCard key={p.id} player={p} maxValues={maxValues}
+                    showPhoto={season === RESULT_SEASONS[0]} />
+                ))}
               </div>
             </section>
           ))
@@ -1235,19 +1432,29 @@ function PlayersTab({ stats, loading, season, onSeason }) {
   )
 }
 
-function PlayerCard({ player: p, maxValues }) {
+// Photos in public/players/ are named after the CURRENT squad's shirt numbers,
+// so they're only shown for the current season (numbers change between seasons).
+function PlayerCard({ player: p, maxValues, showPhoto }) {
   const posColor  = POS_COLOR[p.position] ?? POS_COLOR[p.position?.[0]] ?? 'var(--muted)'
   const isGK      = ['G', 'GK'].includes(p.position)
   const initials  = (p.shortName || p.name).split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase()
-  const photoSrc  = `/fcb/players/${String(p.jersey).padStart(2, '0')}.jpg`
+  const photoSrc  = `${import.meta.env.BASE_URL}players/${String(p.jersey).padStart(2, '0')}.jpg`
   const [photoErr,    setPhotoErr   ] = useState(false)
   const [expanded,    setExpanded   ] = useState(false)
+
+  // Close the radar modal with Escape
+  useEffect(() => {
+    if (!expanded) return
+    const onKey = e => { if (e.key === 'Escape') setExpanded(false) }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [expanded])
 
   return (
     <div className="player-card">
       {/* Header: photo/avatar + name */}
       <div className="plc-header">
-        {!photoErr
+        {showPhoto && p.jersey && !photoErr
           ? <div className="plc-avatar" style={{ borderColor: posColor, padding: 0, overflow: 'hidden' }}>
               <img src={photoSrc} alt={p.shortName} className="plc-photo"
                 onError={() => setPhotoErr(true)} />
@@ -1286,9 +1493,9 @@ function PlayerCard({ player: p, maxValues }) {
                     <StripStat icon="⚽" val={p.goals}         label="Gols" gold />
                     <StripStat icon="🎯" val={p.assists}       label="Assist." />
                     <StripStat icon="👟" val={p.shotsOnTarget} label="Tirs/P" />
-                    <StripStat icon="💪" val={p.foulsWon}      label="Duels" />
+                    <StripStat icon="💪" val={p.foulsWon}      label="F. rebudes" />
                     <StripStat icon="🔫" val={p.totalShots}    label="Tirs" />
-                    <StripStat icon="🛡️" val={p.foulsCommitted} label="Pressió" />
+                    <StripStat icon="🛡️" val={p.foulsCommitted} label="F. fetes" />
                   </div>
                   <button className="radar-modal-close" onClick={() => setExpanded(false)}>✕ Tanca</button>
                 </div>
@@ -1304,7 +1511,7 @@ function PlayerCard({ player: p, maxValues }) {
           <StripStat icon="⚽" val={p.goals}         label="Gols" gold />
           <StripStat icon="🎯" val={p.assists}       label="Assist." />
           <StripStat icon="👟" val={p.shotsOnTarget} label="Tirs/P" />
-          <StripStat icon="💪" val={p.foulsWon}      label="Duels" />
+          <StripStat icon="💪" val={p.foulsWon}      label="F. rebudes" />
           {p.yellowCards > 0 && <span className="card-y">{p.yellowCards}</span>}
           {p.redCards    > 0 && <span className="card-r">{p.redCards}</span>}
         </div>
