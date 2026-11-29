@@ -47,7 +47,7 @@ React app with almost all UI and data fetching in `src/App.jsx` (~1500 lines). P
 |-----|-------------|
 | `predict` | Prediction form for the next upcoming (or in-progress) match + list of next 5 matches. Inputs are locked once `match.date <= now` (clock ticks every 30s); predictions are reloaded at that moment because the server only reveals the opponent's prediction after kickoff. |
 | `results` | Filterable list of completed matches with each player's prediction and points. Filters: result (W/D/L) and season. |
-| `standings` | Head-to-head point totals, a breakdown table of every scored match, and a scoring guide. |
+| `standings` | Head-to-head point totals for the current season, a breakdown table of **every** completed match of the season (including ones with no sheet row, shown as "sense pronòstic"), a scoring guide and last season's recap. |
 | `players` | Player cards with radar charts (outfield) or stat grids (GK). Radar modal rendered via `createPortal` to escape card `transform` context. Stats held in state per season (`statsBySeason`) and cached in `localStorage` for 12 h. Radar values are season totals; labels must describe the ESPN stat literally (e.g. `foulsSuffered` = "F. rebudes"). Photos (`public/players/NN.jpg`, by shirt number) are shown only for the current season. |
 
 ### Key conventions

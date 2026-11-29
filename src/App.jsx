@@ -505,10 +505,15 @@ export default function App() {
   )
 
   // Only this season's matches count toward the live standings — both players
-  // start each season at 0 pts, no manual reset needed.
+  // start each season at 0 pts, no manual reset needed. Every completed match
+  // of the season is listed, including ones nobody predicted (no sheet row),
+  // so the breakdown never silently skips a match.
   const currentSeasonMatches = useMemo(() =>
-    scoredMatches.filter(m => m.season === CURRENT_SEASON),
-    [scoredMatches]
+    completed.filter(m => m.season === CURRENT_SEASON && m.scoreReliable).map(m => {
+      const p = predictions[m.id]
+      return { ...m, pred: p ?? {}, victorPts: pointsFor(m, p, 'victor'), maxPts: pointsFor(m, p, 'max') }
+    }),
+    [completed, predictions]
   )
 
   const standings = useMemo(() => ({
