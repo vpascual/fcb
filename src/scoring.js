@@ -9,17 +9,38 @@ export function isPlaced(v) {
   return v !== '' && v != null && !Number.isNaN(Number(v))
 }
 
-// calcPoints(barcaGoals, oppGoals, predBarca, predOpp)
-//   5 = exact score, 3 = correct result + goal difference, 1 = correct result, 0 = wrong
+// Scoring rules change on 1 January 2027 (Madrid time); the first match under
+// the new rules is Espanyol–Barça on 2 Jan 2027. Earlier matches keep the
+// classic rules, so past points never change.
+//   classic: exact 5 · goal difference 3 · result 1 · wrong 0
+//   bonus:   exact 5 + total goals of the match (90') · goal difference 3 · result 1 · wrong 0
+// The bonus is only for an exact hit: getting one team's goals right is worth nothing extra.
+export const BONUS_RULES_FROM = new Date('2027-01-01T00:00:00+01:00')
+
+export function rulesFor(match) {
+  const d = match?.date ? new Date(match.date) : null
+  return d && d >= BONUS_RULES_FROM ? 'bonus' : 'classic'
+}
+
+// hitKind(barcaGoals, oppGoals, predBarca, predOpp)
+//   'exact' | 'gd' (correct result + goal difference) | 'result' | 'wrong'
 //   null = no prediction
-export function calcPoints(barcaGoals, oppGoals, predBarca, predOpp) {
+export function hitKind(barcaGoals, oppGoals, predBarca, predOpp) {
   if (!isPlaced(predBarca) || !isPlaced(predOpp)) return null
   const pb = Number(predBarca), po = Number(predOpp)
-  if (barcaGoals === pb && oppGoals === po) return 5
+  if (barcaGoals === pb && oppGoals === po) return 'exact'
   const aGD = barcaGoals - oppGoals, pGD = pb - po
-  if (aGD === pGD) return 3                       // same GD implies same sign
-  if (Math.sign(aGD) === Math.sign(pGD)) return 1
-  return 0
+  if (aGD === pGD) return 'gd'                    // same GD implies same sign
+  if (Math.sign(aGD) === Math.sign(pGD)) return 'result'
+  return 'wrong'
+}
+
+// calcPoints(barcaGoals, oppGoals, predBarca, predOpp, rules = 'classic') → number | null
+export function calcPoints(barcaGoals, oppGoals, predBarca, predOpp, rules = 'classic') {
+  const kind = hitKind(barcaGoals, oppGoals, predBarca, predOpp)
+  if (kind == null) return null
+  if (kind === 'exact') return rules === 'bonus' ? 5 + barcaGoals + oppGoals : 5
+  return { gd: 3, result: 1, wrong: 0 }[kind]
 }
 
 // Predictions are stored in home/away order (`victorHome`, `victorAway`),
@@ -32,11 +53,27 @@ export function playerPrediction(pred, playerId) {
   return { home, away, placed: isPlaced(home) && isPlaced(away) }
 }
 
-export function pointsFor(match, pred, playerId) {
+function barcaOrder(match, pred, playerId) {
   const { home, away, placed } = playerPrediction(pred, playerId)
   if (!placed) return null
-  const [pb, po] = match.isHome ? [home, away] : [away, home]
-  return calcPoints(match.barcaGoals, match.opponentGoals, pb, po)
+  return match.isHome ? [home, away] : [away, home]
+}
+
+export function pointsFor(match, pred, playerId) {
+  const p = barcaOrder(match, pred, playerId)
+  return p && calcPoints(match.barcaGoals, match.opponentGoals, p[0], p[1], rulesFor(match))
+}
+
+export function kindFor(match, pred, playerId) {
+  const p = barcaOrder(match, pred, playerId)
+  return p && hitKind(match.barcaGoals, match.opponentGoals, p[0], p[1])
+}
+
+// Who leads: more points; on a tie, more exact hits; else null (draw).
+export function leaderOf(a, b) {
+  if (a.points !== b.points) return a.points > b.points ? 'victor' : 'max'
+  if (a.exact  !== b.exact)  return a.exact  > b.exact  ? 'victor' : 'max'
+  return null
 }
 
 // Result after 90 minutes. Extra time is ignored; a penalty shoot-out is a draw.

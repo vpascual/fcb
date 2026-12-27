@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
 import { createPortal } from 'react-dom'
-import { pointsFor, playerPrediction, resultOf, regulationGoals, sanitizeScoreInput } from './scoring.js'
+import { pointsFor, kindFor, leaderOf, playerPrediction, resultOf, regulationGoals, sanitizeScoreInput } from './scoring.js'
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 const BARCA_ID   = '83'
@@ -32,11 +32,20 @@ const KICKOFF_TIME_FMT = new Intl.DateTimeFormat('ca', {
 })
 
 // ─── Scoring (logic lives in scoring.js) ─────────────────────────────────────
+// Keyed by hit kind (kindFor): from 2027 an exact hit is worth more than 5
 const PT = {
-  5: { icon: '🎯', cls: 'pts-5', text: 'Resultat exacte!'    },
-  3: { icon: '⭐', cls: 'pts-3', text: 'Diferència correcta' },
-  1: { icon: '✓',  cls: 'pts-1', text: 'Resultat correcte'  },
-  0: { icon: '✗',  cls: 'pts-0', text: 'Incorrecte'         },
+  exact:  { icon: '🎯', cls: 'pts-5', text: 'Resultat exacte!'    },
+  gd:     { icon: '⭐', cls: 'pts-3', text: 'Diferència correcta' },
+  result: { icon: '✓',  cls: 'pts-1', text: 'Resultat correcte'  },
+  wrong:  { icon: '✗',  cls: 'pts-0', text: 'Incorrecte'         },
+}
+
+function withPoints(m, p) {
+  return {
+    ...m, pred: p ?? {},
+    victorPts: pointsFor(m, p, 'victor'), maxPts: pointsFor(m, p, 'max'),
+    victorKind: kindFor(m, p, 'victor'),  maxKind: kindFor(m, p, 'max'),
+  }
 }
 
 // ─── Countdown helper ─────────────────────────────────────────────────────────
@@ -482,10 +491,7 @@ export default function App() {
   // Standings: merge predictions with completed results by ESPN event id.
   // Matches whose 90-minute score couldn't be confirmed are left out.
   const scoredMatches = useMemo(() =>
-    completed.filter(m => predictions[m.id] && m.scoreReliable).map(m => {
-      const p = predictions[m.id]
-      return { ...m, pred: p, victorPts: pointsFor(m, p, 'victor'), maxPts: pointsFor(m, p, 'max') }
-    }),
+    completed.filter(m => predictions[m.id] && m.scoreReliable).map(m => withPoints(m, predictions[m.id])),
     [completed, predictions]
   )
 
@@ -494,17 +500,17 @@ export default function App() {
   // of the season is listed, including ones nobody predicted (no sheet row),
   // so the breakdown never silently skips a match.
   const currentSeasonMatches = useMemo(() =>
-    completed.filter(m => m.season === CURRENT_SEASON && m.scoreReliable).map(m => {
-      const p = predictions[m.id]
-      return { ...m, pred: p ?? {}, victorPts: pointsFor(m, p, 'victor'), maxPts: pointsFor(m, p, 'max') }
-    }),
+    completed.filter(m => m.season === CURRENT_SEASON && m.scoreReliable).map(m => withPoints(m, predictions[m.id])),
     [completed, predictions]
   )
 
-  const standings = useMemo(() => ({
-    victor: currentSeasonMatches.reduce((s, m) => s + (m.victorPts ?? 0), 0),
-    max:    currentSeasonMatches.reduce((s, m) => s + (m.maxPts    ?? 0), 0),
-  }), [currentSeasonMatches])
+  const standings = useMemo(() => {
+    const sum = id => ({
+      points: currentSeasonMatches.reduce((s, m) => s + (m[`${id}Pts`] ?? 0), 0),
+      exact:  currentSeasonMatches.filter(m => m[`${id}Kind`] === 'exact').length,
+    })
+    return { victor: sum('victor'), max: sum('max') }
+  }, [currentSeasonMatches])
 
   // Previous season recap: iterate ALL completed matches of that season (not
   // just scoredMatches) so missed predictions ("oblidats") get counted too.
@@ -513,14 +519,15 @@ export default function App() {
     const mk = playerId => {
       let placed = 0, forgotten = 0, exact = 0, gd = 0, result = 0, wrong = 0, points = 0
       matches.forEach(m => {
-        const pts = pointsFor(m, predictions[m.id], playerId)
+        const pts  = pointsFor(m, predictions[m.id], playerId)
+        const kind = kindFor(m, predictions[m.id], playerId)
         if (pts == null) { forgotten++; return }
         placed++
         points += pts
-        if      (pts === 5) exact++
-        else if (pts === 3) gd++
-        else if (pts === 1) result++
-        else                wrong++
+        if      (kind === 'exact')  exact++
+        else if (kind === 'gd')     gd++
+        else if (kind === 'result') result++
+        else                        wrong++
       })
       const hits = exact + gd + result
       return {
@@ -672,7 +679,7 @@ function Header({ player, standings, onSwitch }) {
         {p && (
           <button className="player-chip" onClick={onSwitch} title="Canvia de jugador">
             {p.emoji} {p.label}
-            <span className="chip-pts">{standings[player]}pts</span>
+            <span className="chip-pts">{standings[player].points}pts</span>
           </button>
         )}
       </div>
@@ -865,17 +872,19 @@ function UpcomingRow({ match }) {
 }
 
 function MiniStandings({ standings }) {
-  const total = standings.victor + standings.max
-  const vPct  = total > 0 ? (standings.victor / total) * 100 : 50
-  const leader = standings.victor > standings.max ? '👨 Victor guanya'
-               : standings.max > standings.victor ? '👦 Max guanya'
+  const v = standings.victor.points, m = standings.max.points
+  const total = v + m
+  const vPct  = total > 0 ? (v / total) * 100 : 50
+  const lead  = leaderOf(standings.victor, standings.max)
+  const leader = lead === 'victor' ? '👨 Victor guanya'
+               : lead === 'max'    ? '👦 Max guanya'
                : 'Empatats!'
   return (
     <div className="mini-standings">
       <div className="ms-title">Classificació · {leader}</div>
       {[
-        { label: '👨 Victor', pts: standings.victor, pct: vPct,       color: 'var(--barca-blue)' },
-        { label: '👦 Max',    pts: standings.max,    pct: 100 - vPct, color: 'var(--barca-red)' },
+        { label: '👨 Victor', pts: v, pct: vPct,       color: 'var(--barca-blue)' },
+        { label: '👦 Max',    pts: m,    pct: 100 - vPct, color: 'var(--barca-red)' },
       ].map(({ label, pts, pct, color }) => (
         <div key={label} className="ms-row">
           <span className="ms-player">{label}</span>
@@ -996,7 +1005,7 @@ function ExtraTimeNote({ match: m }) {
 }
 
 function ScoredMatchCard({ match }) {
-  const { barcaGoals: bh, opponentGoals: bo, pred, victorPts: vp, maxPts: mp } = match
+  const { barcaGoals: bh, opponentGoals: bo, pred, victorPts: vp, maxPts: mp, victorKind: vk, maxKind: mk } = match
   const resultColor = bh > bo ? '#27ae60' : bh === bo ? '#f39c12' : '#e74c3c'
   const resultChar  = bh > bo ? 'V' : bh === bo ? 'E' : 'D'
 
@@ -1014,16 +1023,16 @@ function ScoredMatchCard({ match }) {
       </div>
       <ExtraTimeNote match={match} />
       <div className="sc-preds">
-        <PredResultRow label="👨 Victor" h={pred.victorHome} a={pred.victorAway} pts={vp} />
-        <PredResultRow label="👦 Max"    h={pred.maxHome}    a={pred.maxAway}    pts={mp} />
+        <PredResultRow label="👨 Victor" h={pred.victorHome} a={pred.victorAway} pts={vp} kind={vk} />
+        <PredResultRow label="👦 Max"    h={pred.maxHome}    a={pred.maxAway}    pts={mp} kind={mk} />
       </div>
     </div>
   )
 }
 
-function PredResultRow({ label, h, a, pts }) {
+function PredResultRow({ label, h, a, pts, kind }) {
   const hasPred = h !== '' && h != null
-  const ptInfo  = pts != null ? PT[pts] : null
+  const ptInfo  = pts != null ? PT[kind] : null
   return (
     <div className="pred-row">
       <span className="pred-player">{label}</span>
@@ -1085,8 +1094,7 @@ function HistoryCard({ match }) {
 function StandingsTab({ scoredMatches, standings, previousSeasonStats, loading }) {
   if (loading) return <Spinner label="Carregant classificació…" />
 
-  const leader = standings.victor > standings.max ? 'victor'
-               : standings.max > standings.victor ? 'max' : null
+  const leader = leaderOf(standings.victor, standings.max)
 
   return (
     <div>
@@ -1101,9 +1109,9 @@ function StandingsTab({ scoredMatches, standings, previousSeasonStats, loading }
         : (
           <>
             <div className="big-scoreboard">
-              <BigPlayerCard id="victor" emoji="👨" label="Victor" pts={standings.victor} leading={leader === 'victor'} />
+              <BigPlayerCard id="victor" emoji="👨" label="Victor" pts={standings.victor.points} leading={leader === 'victor'} />
               <div className="bsc-vs">vs</div>
-              <BigPlayerCard id="max"    emoji="👦" label="Max"    pts={standings.max}    leading={leader === 'max'}    />
+              <BigPlayerCard id="max"    emoji="👦" label="Max"    pts={standings.max.points}    leading={leader === 'max'}    />
             </div>
 
             <h2 className="section-title" style={{ marginTop: '2rem' }}>Resum per partits</h2>
@@ -1115,7 +1123,7 @@ function StandingsTab({ scoredMatches, standings, previousSeasonStats, loading }
                 <span>👦 Max</span>
               </div>
               {scoredMatches.map(m => {
-                const { victorPts: vp, maxPts: mp, pred } = m
+                const { victorPts: vp, maxPts: mp, victorKind: vk, maxKind: mk, pred } = m
                 return (
                   <div key={m.id} className="bd-row">
                     <span className="bd-match">
@@ -1126,14 +1134,14 @@ function StandingsTab({ scoredMatches, standings, previousSeasonStats, loading }
                       style={{ color: m.barcaGoals > m.opponentGoals ? '#27ae60' : m.barcaGoals === m.opponentGoals ? '#f39c12' : '#e74c3c' }}>
                       {m.isHome ? `${m.barcaGoals}–${m.opponentGoals}` : `${m.opponentGoals}–${m.barcaGoals}`}
                     </span>
-                    <span className={`bd-pts ${vp != null ? PT[vp].cls : 'pts-0'}`}>
-                      {vp != null ? `${PT[vp].icon} ${vp}` : '✗ 0'}
+                    <span className={`bd-pts ${vp != null ? PT[vk].cls : 'pts-0'}`}>
+                      {vp != null ? `${PT[vk].icon} ${vp}` : '✗ 0'}
                       {pred.victorHome !== '' && pred.victorHome != null
                         ? <span className="bd-pred">({pred.victorHome}–{pred.victorAway})</span>
                         : <span className="bd-pred muted">sense pronòstic</span>}
                     </span>
-                    <span className={`bd-pts ${mp != null ? PT[mp].cls : 'pts-0'}`}>
-                      {mp != null ? `${PT[mp].icon} ${mp}` : '✗ 0'}
+                    <span className={`bd-pts ${mp != null ? PT[mk].cls : 'pts-0'}`}>
+                      {mp != null ? `${PT[mk].icon} ${mp}` : '✗ 0'}
                       {pred.maxHome !== '' && pred.maxHome != null
                         ? <span className="bd-pred">({pred.maxHome}–{pred.maxAway})</span>
                         : <span className="bd-pred muted">sense pronòstic</span>}
@@ -1144,8 +1152,8 @@ function StandingsTab({ scoredMatches, standings, previousSeasonStats, loading }
               <div className="bd-row bd-total">
                 <span><strong>Total</strong></span>
                 <span></span>
-                <span className="bd-pts"><strong>{standings.victor} pts</strong></span>
-                <span className="bd-pts"><strong>{standings.max} pts</strong></span>
+                <span className="bd-pts"><strong>{standings.victor.points} pts</strong></span>
+                <span className="bd-pts"><strong>{standings.max.points} pts</strong></span>
               </div>
             </div>
           </>
@@ -1166,7 +1174,7 @@ function LastSeasonSummary({ stats }) {
   }
 
   const { victor: v, max: m } = stats
-  const leader = v.points > m.points ? 'victor' : m.points > v.points ? 'max' : null
+  const leader = leaderOf(v, m)
   const leaderLabel = leader === 'victor' ? '👨 Victor' : leader === 'max' ? '👦 Max' : null
 
   const rows = [
@@ -1225,10 +1233,10 @@ function BigPlayerCard({ emoji, label, pts, leading }) {
 // ─── Scoring guide ────────────────────────────────────────────────────────────
 function ScoringGuide() {
   const rules = [
-    { icon: '🎯', cls: 'pts-5', pts: '5 punts', desc: 'Resultat exacte — tots dos gols encertats',         example: 'ex. pronòstic 2–1, resultat 2–1' },
-    { icon: '⭐', cls: 'pts-3', pts: '3 punts', desc: 'Resultat correcte i diferència de gols exacta',     example: 'ex. pronòstic 3–1, resultat 4–2 (totes dues victòries per 2)' },
-    { icon: '✓',  cls: 'pts-1', pts: '1 punt',  desc: 'Resultat correcte (victòria / empat / derrota)',    example: 'ex. pronòstic 1–0, resultat 3–1' },
-    { icon: '✗',  cls: 'pts-0', pts: '0 punts', desc: 'Resultat incorrecte',                               example: 'ex. pronòstic victòria, el Barça perd' },
+    { icon: '🎯', cls: 'pts-5', pts: '5 + gols', desc: 'Resultat exacte: 5 punts més els gols del partit',   example: 'ex. pronòstic 2–1, resultat 2–1 → 5 + 3 = 8 punts' },
+    { icon: '⭐', cls: 'pts-3', pts: '3 punts',  desc: 'Resultat correcte i diferència de gols exacta',     example: 'ex. pronòstic 3–1, resultat 4–2 (totes dues victòries per 2)' },
+    { icon: '✓',  cls: 'pts-1', pts: '1 punt',   desc: 'Resultat correcte (victòria / empat / derrota)',    example: 'ex. pronòstic 5–0, resultat 5–2: només el guanyador' },
+    { icon: '✗',  cls: 'pts-0', pts: '0 punts',  desc: 'Resultat incorrecte o sense pronòstic',             example: 'ex. pronòstic victòria, el Barça perd' },
   ]
   return (
     <div className="scoring-guide">
@@ -1245,6 +1253,9 @@ function ScoringGuide() {
           </div>
         ))}
       </div>
+      <p className="sr-example" style={{ marginTop: '0.75rem' }}>
+        Només compten els 90 minuts (els penals són empat). Els gols extra del resultat exacte compten des de l'1 de gener de 2027; els partits anteriors tenen 5 punts per l'exacte. En cas d'empat a punts, guanya qui té més resultats exactes.
+      </p>
     </div>
   )
 }

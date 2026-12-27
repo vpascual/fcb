@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  calcPoints, pointsFor, resultOf, regulationGoals, sanitizeScoreInput, isPlaced,
+  calcPoints, pointsFor, kindFor, rulesFor, leaderOf, resultOf, regulationGoals, sanitizeScoreInput, isPlaced,
 } from './scoring.js'
 
 test('calcPoints: exact, goal difference, result, wrong', () => {
@@ -73,4 +73,35 @@ test('isPlaced', () => {
   assert.equal(isPlaced('0'), true)
   assert.equal(isPlaced(''), false)
   assert.equal(isPlaced(null), false)
+})
+
+test('bonus rules from 1 Jan 2027: exact = 5 + total goals, the rest unchanged', () => {
+  const at = (iso, bg, og) => ({ isHome: true, barcaGoals: bg, opponentGoals: og, date: new Date(iso) })
+  const p = (h, a) => ({ victorHome: h, victorAway: a })
+  const old = at('2026-12-19T20:00:00Z', 2, 1), neu = at('2027-01-02T20:00:00Z', 2, 1)
+  // classic rules kept for every match before 2027
+  assert.equal(pointsFor(old, p(2, 1), 'victor'), 5)
+  assert.equal(pointsFor(at('2026-12-31T22:59:00Z', 5, 1), p(5, 1), 'victor'), 5)
+  assert.equal(pointsFor({ isHome: true, barcaGoals: 2, opponentGoals: 1 }, p(2, 1), 'victor'), 5) // no date
+  // new rules
+  assert.equal(pointsFor(neu, p(2, 1), 'victor'), 8)
+  assert.equal(pointsFor(at('2027-01-02T20:00:00Z', 5, 1), p(5, 1), 'victor'), 11)
+  assert.equal(pointsFor(at('2027-01-02T20:00:00Z', 1, 0), p(1, 0), 'victor'), 6)
+  assert.equal(pointsFor(at('2027-01-02T20:00:00Z', 0, 0), p(0, 0), 'victor'), 5)
+  assert.equal(pointsFor(at('2027-01-02T20:00:00Z', 4, 2), p(3, 1), 'victor'), 3)
+  assert.equal(pointsFor(at('2027-01-02T20:00:00Z', 5, 2), p(5, 0), 'victor'), 1) // one team's goals right: no bonus
+  assert.equal(pointsFor(at('2027-01-02T20:00:00Z', 1, 2), p(2, 1), 'victor'), 0)
+  // away game: still in home/away order
+  assert.equal(pointsFor({ isHome: false, barcaGoals: 4, opponentGoals: 1, date: new Date('2027-01-02T20:00:00Z') }, p(1, 4), 'victor'), 10)
+  assert.equal(kindFor(neu, p(2, 1), 'victor'), 'exact')
+  assert.equal(kindFor(neu, p(3, 1), 'victor'), 'result')
+  assert.equal(kindFor(neu, {}, 'victor'), null)
+  assert.equal(rulesFor(old), 'classic')
+  assert.equal(rulesFor(neu), 'bonus')
+})
+
+test('leaderOf: points, then exact hits, else draw', () => {
+  assert.equal(leaderOf({ points: 10, exact: 0 }, { points: 9, exact: 3 }), 'victor')
+  assert.equal(leaderOf({ points: 10, exact: 1 }, { points: 10, exact: 2 }), 'max')
+  assert.equal(leaderOf({ points: 10, exact: 2 }, { points: 10, exact: 2 }), null)
 })
