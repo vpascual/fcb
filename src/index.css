@@ -9,6 +9,7 @@
   --border:     #242438;
   --text:       #eeeef8;
   --muted:      #7878a0;
+  --danger:     #e74c3c;
   --radius:     12px;
   --font:       'Inter', system-ui, sans-serif;
 }
@@ -74,6 +75,14 @@ code   { background: var(--surface2); padding: 0.1em 0.35em; border-radius: 4px;
 }
 .gate-btn:hover { border-color: var(--barca-blue); transform: translateY(-2px); box-shadow: 0 8px 24px rgba(0,77,152,0.3); }
 .gate-emoji { font-size: 2.5rem; }
+.pin-input {
+  width: 10rem; text-align: center; font-size: 1.5rem; letter-spacing: 0.3em;
+  background: var(--surface2); border: 2px solid var(--border); color: var(--text);
+  border-radius: 10px; padding: 0.6rem;
+}
+.pin-input:focus { outline: none; border-color: var(--barca-blue); }
+.gate-error { color: var(--danger); font-size: 0.9rem; font-weight: 600; text-align: center; }
+.gate-actions { display: flex; gap: 0.75rem; align-items: center; }
 
 /* ─── Nav ─────────────────────────────────────────────────────────────────── */
 .nav {
@@ -115,6 +124,10 @@ code   { background: var(--surface2); padding: 0.1em 0.35em; border-radius: 4px;
 .setup-banner {
   background: rgba(237,187,0,0.08); border: 1px solid rgba(237,187,0,0.3);
   border-radius: var(--radius); padding: 1rem 1.25rem; margin-bottom: 1.25rem; color: var(--barca-gold);
+}
+.error-banner {
+  background: rgba(231,76,60,0.1); border: 1px solid rgba(231,76,60,0.4); color: var(--danger);
+  border-radius: var(--radius); padding: 0.75rem 1rem; margin-bottom: 1.25rem; font-size: 0.9rem; font-weight: 600;
 }
 .setup-banner p { font-size: 0.85rem; margin-top: 0.35rem; color: var(--text); opacity: 0.8; }
 
@@ -172,6 +185,8 @@ code   { background: var(--surface2); padding: 0.1em 0.35em; border-radius: 4px;
 .save-btn:hover:not(:disabled)  { background: #0060bc; }
 .save-btn:active:not(:disabled) { transform: scale(0.97); }
 .save-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.save-error { font-size: 0.85rem; color: var(--danger); font-weight: 600; margin-top: 0.5rem; display: block; }
+.extra-note { font-size: 0.72rem; color: var(--muted); text-align: center; margin-top: 0.35rem; }
 .saved-msg { font-size: 0.8rem; color: #27ae60; font-weight: 600; margin-top: 0.5rem; display: block; }
 
 .pc-opp-pred { background: var(--surface2); border-radius: 10px; padding: 1rem 1.25rem; }
