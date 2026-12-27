@@ -75,14 +75,6 @@ code   { background: var(--surface2); padding: 0.1em 0.35em; border-radius: 4px;
 }
 .gate-btn:hover { border-color: var(--barca-blue); transform: translateY(-2px); box-shadow: 0 8px 24px rgba(0,77,152,0.3); }
 .gate-emoji { font-size: 2.5rem; }
-.pin-input {
-  width: 10rem; text-align: center; font-size: 1.5rem; letter-spacing: 0.3em;
-  background: var(--surface2); border: 2px solid var(--border); color: var(--text);
-  border-radius: 10px; padding: 0.6rem;
-}
-.pin-input:focus { outline: none; border-color: var(--barca-blue); }
-.gate-error { color: var(--danger); font-size: 0.9rem; font-weight: 600; text-align: center; }
-.gate-actions { display: flex; gap: 0.75rem; align-items: center; }
 
 /* ─── Nav ─────────────────────────────────────────────────────────────────── */
 .nav {
