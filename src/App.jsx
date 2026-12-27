@@ -235,10 +235,9 @@ async function fetchCompleted() {
 }
 
 // ─── Google Sheets / Apps Script ─────────────────────────────────────────────
-// Sheet columns: matchId | victorHome | victorAway | maxHome | maxAway | kickoff | league
-// The script enforces the rules (PIN, kickoff lock, hiding the other player's
-// prediction until kickoff). See google-apps-script.js.
-const PIN_KEY    = 'barca_pin'
+// Sheet columns: matchId | victorHome | victorAway | maxHome | maxAway
+// No auth: the game is played on trust. Locking at kickoff and hiding the
+// other player's prediction until then are done in the UI. See google-apps-script.js.
 const PLAYER_KEY = 'barca_player'
 
 function readStorage(key) { try { return localStorage.getItem(key) } catch { return null } }
@@ -250,13 +249,11 @@ function scriptUrl(params) {
   return `${SCRIPT_URL}?${new URLSearchParams(params).toString()}`
 }
 
-// → { ok: true, predictions } | { ok: false, error: 'auth' | 'network' | ... }
-async function fetchPredictions(player, pin) {
+// → { ok: true, predictions } | { ok: false, error: 'network' | ... }
+async function fetchPredictions() {
   if (!SCRIPT_URL) return { ok: true, predictions: {} }
   try {
-    const params = { action: 'getData' }
-    if (player && pin) Object.assign(params, { player, pin })
-    const r = await fetch(scriptUrl(params))
+    const r = await fetch(scriptUrl({ action: 'getData' }))
     if (!r.ok) return { ok: false, error: 'network' }
     const data = await r.json()
     if (data.error) return { ok: false, error: data.error }
@@ -267,11 +264,11 @@ async function fetchPredictions(player, pin) {
 }
 
 // GET-based save avoids CORS preflight.
-// → { ok: true } | { ok: false, error: 'auth' | 'locked' | 'invalid' | 'espn' | 'network' | 'server' }
-async function savePrediction({ matchId, league, player, pin, h, a }) {
+// → { ok: true } | { ok: false, error: 'network' | 'server' | ... }
+async function savePrediction({ matchId, player, h, a }) {
   if (!SCRIPT_URL) return { ok: false, error: 'config' }
   try {
-    const r = await fetch(scriptUrl({ action: 'save', matchId, league, player, pin, h: Number(h), a: Number(a) }))
+    const r = await fetch(scriptUrl({ action: 'save', matchId, player, h: Number(h), a: Number(a) }))
     if (!r.ok) return { ok: false, error: 'network' }
     const data = await r.json()
     return data.ok ? { ok: true } : { ok: false, error: data.error ?? 'server' }
@@ -279,10 +276,6 @@ async function savePrediction({ matchId, league, player, pin, h, a }) {
 }
 
 const SAVE_ERRORS = {
-  auth:    'PIN incorrecte. Torna a triar jugador.',
-  locked:  'El partit ja ha començat: pronòstic tancat.',
-  invalid: 'Pronòstic no vàlid.',
-  espn:    "No s'ha pogut verificar el partit amb ESPN. Torna-ho a provar.",
   network: "Error de connexió: el pronòstic NO s'ha desat.",
   server:  "Error del servidor: el pronòstic NO s'ha desat.",
   config:  'Google Sheets no està configurat.',
@@ -373,11 +366,9 @@ async function fetchPlayerStats(seasonYear) {
 
 // ─── Root App ─────────────────────────────────────────────────────────────────
 export default function App() {
-  // Identity: player + PIN, both remembered on this device. The PIN is
-  // checked by the Apps Script on every request.
+  // Identity: which player is using this device (no password — played on trust)
   const [player, setPlayer] = useState(() => readStorage(PLAYER_KEY))
-  const [pin,    setPin   ] = useState(() => readStorage(PIN_KEY))
-  const loggedIn = !!player && (!!pin || !SCRIPT_URL)
+  const loggedIn = !!player
 
   const TABS = ['predict', 'results', 'standings', 'players']
   const [tab, setTab] = useState(() => {
@@ -432,22 +423,16 @@ export default function App() {
     fetchCompleted().then(c => { setCompleted(c); setLoadingComp(false) })
   }, [])
 
-  function logout(message) {
+  function logout() {
     writeStorage(PLAYER_KEY, null)
-    writeStorage(PIN_KEY, null)
     setPlayer(null)
-    setPin(null)
-    setPredictions({})
-    setPredsError(message ?? null)
   }
 
   async function loadPredictions() {
-    const res = await fetchPredictions(player, pin)
+    const res = await fetchPredictions()
     if (res.ok) {
       setPredictions(res.predictions)
       setPredsError(null)
-    } else if (res.error === 'auth') {
-      logout('El PIN ha canviat o no és correcte. Torna a entrar.')
     } else {
       setPredsError("No s'han pogut carregar els pronòstics.")
     }
@@ -458,7 +443,7 @@ export default function App() {
     if (!loggedIn) return
     setLoadingPreds(true)
     loadPredictions()
-  }, [loggedIn, player, pin])
+  }, [loggedIn])
 
   // Fetch player stats lazily when the Players tab is visited (once per season)
   useEffect(() => {
@@ -562,12 +547,11 @@ export default function App() {
     setSaving(true)
     setSaveMsg(null)
     const res = await savePrediction({
-      matchId: nextMatch.id, league: nextMatch.leagueSlug, player, pin, h: predH, a: predA,
+      matchId: nextMatch.id, player, h: predH, a: predA,
     })
     setSaving(false)
     if (!res.ok) {
       setSaveMsg({ ok: false, text: SAVE_ERRORS[res.error] ?? SAVE_ERRORS.server })
-      if (res.error === 'auth') logout(SAVE_ERRORS.auth)
       return
     }
     setPredictions(prev => ({
@@ -595,14 +579,9 @@ export default function App() {
     return list
   }, [completed, filterSeason, filterRes])
 
-  // Called by the gate once the PIN has been accepted by the server
-  function login(p, newPin, preds) {
+  function login(p) {
     writeStorage(PLAYER_KEY, p)
-    writeStorage(PIN_KEY, newPin)
-    if (preds) { setPredictions(preds); setLoadingPreds(false) }
-    setPredsError(null)
     setPlayer(p)
-    setPin(newPin)
   }
 
   return (
@@ -610,7 +589,7 @@ export default function App() {
       <Header player={loggedIn ? player : null} standings={standings} onSwitch={() => logout()} />
 
       {!loggedIn
-        ? <PlayerGate onLogin={login} notice={predsError} />
+        ? <PlayerGate onLogin={login} />
         : <>
             <Nav tab={tab} onTab={setTab} />
             <main className="main">
@@ -704,55 +683,13 @@ function Header({ player, standings, onSwitch }) {
 // ─── Player gate ──────────────────────────────────────────────────────────────
 const GATE_PLAYERS = [{ id: 'victor', emoji: '👨', label: 'Victor' }, { id: 'max', emoji: '👦', label: 'Max' }]
 
-function PlayerGate({ onLogin, notice }) {
-  const [chosen,   setChosen  ] = useState(null)
-  const [pinInput, setPinInput] = useState('')
-  const [checking, setChecking] = useState(false)
-  const [error,    setError   ] = useState(null)
-
-  async function choose(id) {
-    if (!SCRIPT_URL) { onLogin(id, null, null); return }
-    setChosen(id)
-    setPinInput('')
-    setError(null)
-  }
-
-  async function submit(e) {
-    e.preventDefault()
-    if (!pinInput) return
-    setChecking(true)
-    setError(null)
-    const res = await fetchPredictions(chosen, pinInput)
-    setChecking(false)
-    if (res.ok) onLogin(chosen, pinInput, res.predictions)
-    else setError(res.error === 'auth' ? 'PIN incorrecte' : "Error de connexió. Torna-ho a provar.")
-  }
-
-  if (chosen) {
-    const p = GATE_PLAYERS.find(x => x.id === chosen)
-    return (
-      <form className="player-gate" onSubmit={submit}>
-        <p className="gate-label">{p.emoji} {p.label}, quin és el teu PIN?</p>
-        <input type="password" inputMode="numeric" autoComplete="current-password" autoFocus
-          className="pin-input" value={pinInput} onChange={e => setPinInput(e.target.value)} />
-        {error && <p className="gate-error">{error}</p>}
-        <div className="gate-actions">
-          <button type="button" className="pill" onClick={() => setChosen(null)}>← Enrere</button>
-          <button type="submit" className="save-btn" disabled={checking || !pinInput}>
-            {checking ? '…' : 'Entra'}
-          </button>
-        </div>
-      </form>
-    )
-  }
-
+function PlayerGate({ onLogin }) {
   return (
     <div className="player-gate">
-      {notice && <p className="gate-error">{notice}</p>}
       <p className="gate-label">Qui juga?</p>
       <div className="gate-buttons">
         {GATE_PLAYERS.map(p => (
-          <button key={p.id} className="gate-btn" onClick={() => choose(p.id)}>
+          <button key={p.id} className="gate-btn" onClick={() => onLogin(p.id)}>
             <span className="gate-emoji">{p.emoji}</span>
             <span>{p.label}</span>
           </button>
